@@ -342,6 +342,14 @@ fn option1_cipher_leaf(block: &Option1CiphertextBlock) -> [u8; 32] {
     h.finalize()[..32].try_into().unwrap()
 }
 
+#[inline]
+fn unbiased_index_from_u128(candidate: u128, num_blocks: u64) -> Option<u64> {
+    let modulus = num_blocks as u128;
+    if modulus == 0 { return None; }
+    let zone = u128::MAX - (u128::MAX % modulus);
+    (candidate < zone).then_some((candidate % modulus) as u64)
+}
+
 fn derive_challenge_indices_bound(
     challenge_nonce: &[u8; 32],
     commitment: &Option1FileCommitment,
@@ -367,7 +375,9 @@ fn derive_challenge_indices_bound(
         h.update(counter.to_le_bytes());
         let digest = h.finalize();
         let mut wide = [0u8; 16]; wide.copy_from_slice(&digest[..16]);
-        out.insert((u128::from_le_bytes(wide) % (num_blocks as u128)) as u64);
+        if let Some(index) = unbiased_index_from_u128(u128::from_le_bytes(wide), num_blocks) {
+            out.insert(index);
+        }
         counter = counter.wrapping_add(1);
     }
     out.into_iter().collect()
