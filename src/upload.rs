@@ -26,6 +26,44 @@ use crate::setup::{Generators, ServerKeys};
 use crate::spend::{SpendProof, SpendResponse, verify_spend};
 use crate::types::Scalar;
 
+struct HmacSha512 {
+    inner: Sha512,
+    outer: Sha512,
+}
+
+impl HmacSha512 {
+    fn new(key: &[u8]) -> Self {
+        const BLOCK_LEN: usize = 128;
+        let mut key_block = [0u8; BLOCK_LEN];
+        if key.len() > BLOCK_LEN {
+            key_block[..64].copy_from_slice(&Sha512::digest(key));
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; BLOCK_LEN];
+        let mut opad = [0x5cu8; BLOCK_LEN];
+        for i in 0..BLOCK_LEN {
+            ipad[i] ^= key_block[i];
+            opad[i] ^= key_block[i];
+        }
+        let mut inner = Sha512::new();
+        inner.update(ipad);
+        let mut outer = Sha512::new();
+        outer.update(opad);
+        Self { inner, outer }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    fn finalize_32(mut self) -> [u8; 32] {
+        let inner_digest = self.inner.finalize();
+        self.outer.update(inner_digest);
+        self.outer.finalize()[..32].try_into().expect("hmac-sha512 length")
+    }
+}
+
 /// Default audit confidence for upload spot-checks.
 /// The verifier enforces this count; clients cannot choose a cheaper proof.
 pub const DEFAULT_FILE_AUDIT_CONFIDENCE: f64 = 0.90;
@@ -49,26 +87,25 @@ pub fn derive_upload_file_challenge_nonce(
     spend_proof: &SpendProof,
     commitment: &Option1FileCommitment,
 ) -> [u8; 32] {
-    let mut h = Sha512::new();
-    h.update(b"EBUT:UPLOAD:OPTION1:SERVER-AUDIT-CHALLENGE:V1");
-    h.update(server_audit_secret);
-    h.update(h_ctx.to_bytes());
-    h.update(current_epoch.to_le_bytes());
-    h.update(now_unix.to_le_bytes());
-    h.update(revocation_list_version.to_le_bytes());
+    let mut mac = HmacSha512::new(server_audit_secret);
+    mac.update(b"EBUT:UPLOAD:OPTION1:SERVER-AUDIT-CHALLENGE:V2");
+    mac.update(&h_ctx.to_bytes());
+    mac.update(&current_epoch.to_le_bytes());
+    mac.update(&now_unix.to_le_bytes());
+    mac.update(&revocation_list_version.to_le_bytes());
     let spend_bytes = spend_proof.canonical_bytes();
-    h.update((spend_bytes.len() as u64).to_le_bytes());
-    h.update(&spend_bytes);
-    h.update(commitment.file_id);
-    h.update(commitment.root_hash);
-    h.update(commitment.num_blocks.to_le_bytes());
-    h.update(commitment.file_size.to_le_bytes());
-    h.update(commitment.file_base.compress().as_bytes());
-    h.update(commitment.file_public_key.compress().as_bytes());
-    h.update(commitment.commitment_base.compress().as_bytes());
-    h.update(commitment.server_nonce);
-    h.update(commitment.file_salt);
-    h.finalize()[..32].try_into().expect("sha512 length")
+    mac.update(&(spend_bytes.len() as u64).to_le_bytes());
+    mac.update(&spend_bytes);
+    mac.update(&commitment.file_id);
+    mac.update(&commitment.root_hash);
+    mac.update(&commitment.num_blocks.to_le_bytes());
+    mac.update(&commitment.file_size.to_le_bytes());
+    mac.update(commitment.file_base.compress().as_bytes());
+    mac.update(commitment.file_public_key.compress().as_bytes());
+    mac.update(commitment.commitment_base.compress().as_bytes());
+    mac.update(&commitment.server_nonce);
+    mac.update(&commitment.file_salt);
+    mac.finalize_32()
 }
 
 /// Derive the public EBUT/application context used as the `app_id` input for
